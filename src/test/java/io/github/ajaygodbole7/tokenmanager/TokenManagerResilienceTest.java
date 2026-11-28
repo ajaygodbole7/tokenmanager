@@ -696,7 +696,7 @@ class TokenManagerResilienceTest extends AbstractMockServerTest {
   }
 
   @Test
-  void shouldNotFallbackOnInvalidEndpoint() throws Exception {
+  void shouldFallbackOnInvalidEndpointWhileCachedTokenUnexpired() throws Exception {
     MutableClock testClock = new MutableClock(Instant.now());
 
     TokenConfig testConfig = TokenConfig.builder()
@@ -726,7 +726,16 @@ class TokenManagerResilienceTest extends AbstractMockServerTest {
       manager.getToken();
       testClock.advance(Duration.ofSeconds(51));
 
-      // Server responds with 404 — wrong endpoint
+      // Proxy answers 404 mid-life. The endpoint is immutable config and the cached
+      // token proves it worked, so this is a blip: serve the unexpired token.
+      mockWebServer.enqueue(new MockResponse()
+          .setResponseCode(404)
+          .setBody("Not Found"));
+
+      assertThat(manager.getToken()).isEqualTo("good-token");
+
+      // Once the cached token has hard-expired there is nothing to fall back to.
+      testClock.advance(Duration.ofSeconds(10));
       mockWebServer.enqueue(new MockResponse()
           .setResponseCode(404)
           .setBody("Not Found"));

@@ -130,6 +130,9 @@ class TokenManagerConcurrencyTest extends AbstractMockServerTest {
                 """, EXPIRED_TOKEN)));
 
     tokenManager.getToken(); // Get initial token (expired by threshold)
+    // refreshThreshold is clamped to half the 1s lifetime: wait past it so the
+    // cached token is due for refresh.
+    Thread.sleep(600);
 
     mockWebServer.enqueue(new MockResponse()
                               .setResponseCode(200)
@@ -274,6 +277,9 @@ class TokenManagerConcurrencyTest extends AbstractMockServerTest {
 
     // Get the initial token (expired by threshold)
     tokenManager.getToken();
+    // refreshThreshold is clamped to half the 1s lifetime: wait past it so the
+    // cached token is due for refresh.
+    Thread.sleep(600);
 
     // Set up a slow refresh response
     mockWebServer.enqueue(new MockResponse()
@@ -750,6 +756,9 @@ class TokenManagerConcurrencyTest extends AbstractMockServerTest {
             """));
 
     tokenManager.getToken();
+    // refreshThreshold is clamped to half the 1s lifetime: wait past it so the
+    // cached token is due for refresh.
+    Thread.sleep(600);
 
     // Set up slow refresh response to increase contention
     mockWebServer.enqueue(new MockResponse()

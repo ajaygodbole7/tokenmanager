@@ -66,12 +66,14 @@ public class TokenConfig {
   @NonNull @Default Set<String> scope = Collections.emptySet();
 
   /**
-   * How long before token expiry to trigger a proactive refresh.
-   * Must be shorter than the token lifetime issued by the authorization server.
-   * If {@code refreshThreshold} &gt;= token lifetime, every
-   * {@link OAuth2TokenManager#getToken()} call will trigger a refresh.
-   * Single-flight prevents concurrent stampede, but throughput may degrade.
-   * Default: 30 seconds.
+   * How long before token expiry to trigger a proactive refresh. This is also the
+   * outage window: while a refresh fails transiently, the cached token is served
+   * until it hard-expires.
+   *
+   * <p>Clamped per token to half the lifetime issued by the authorization server
+   * (logged once when it applies), so a generous threshold never defeats the cache
+   * for short-lived tokens. E.g. a 5-minute threshold with 5-minute tokens refreshes
+   * 2.5 minutes before expiry. Default: 30 seconds.
    */
   @NonNull @Default Duration refreshThreshold = DEFAULT_REFRESH_THRESHOLD;
 

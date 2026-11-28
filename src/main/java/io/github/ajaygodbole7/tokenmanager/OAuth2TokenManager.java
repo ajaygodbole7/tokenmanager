@@ -138,9 +138,10 @@ public final class OAuth2TokenManager implements TokenProvider {
     this.httpClient = Optional.ofNullable(config.getHttpClient())
         .orElseGet(() -> createHttpClient(config.getHttpTimeout()));
     this.executor = Executors.newVirtualThreadPerTaskExecutor();
+    // Computed before the breaker, which uses it to bound the half-open probe.
+    this.overallTimeout = computeOverallTimeout();
     this.circuitBreaker = createCircuitBreaker();
     this.retry = createRetry();
-    this.overallTimeout = computeOverallTimeout();
 
 
     // null currentToken forces a refresh on first call
@@ -279,10 +280,25 @@ public final class OAuth2TokenManager implements TokenProvider {
    */
   private String returnCachedTokenIfValid() {
     OAuth2Token token = currentToken;
-    if (token != null && token.isValid(config.getRefreshThreshold(), clock)) {
+    if (token != null && token.isValid(effectiveRefreshThreshold(token), clock)) {
       return token.tokenValue();
     }
     return null;
+  }
+
+  /**
+   * The configured refreshThreshold, clamped to half the token's lifetime.
+   *
+   * <p>A threshold at or above the lifetime would make every token "due for refresh"
+   * the moment it arrives, so the cache never serves a hit and every getToken() goes
+   * to the server. Clamping keeps a generous threshold (chosen for outage tolerance)
+   * safe when the server issues short-lived tokens: the first half of the lifetime is
+   * served from cache, the second half is the refresh-and-fallback window.
+   */
+  Duration effectiveRefreshThreshold(OAuth2Token token) {
+    Duration halfLifetime = Duration.between(token.issuedAt(), token.expiresAt()).dividedBy(2);
+    Duration configured = config.getRefreshThreshold();
+    return configured.compareTo(halfLifetime) <= 0 ? configured : halfLifetime;
   }
 
   /**
@@ -323,6 +339,9 @@ public final class OAuth2TokenManager implements TokenProvider {
     if (cause instanceof CallNotPermittedException cnpe) {
       return new ServiceUnavailableException("Circuit breaker is open", cnpe);
     }
+    if (cause instanceof TimeoutException te) {
+      return new ServiceUnavailableException("Token refresh timed out", te);
+    }
     if (cause instanceof RuntimeException re) {
       for (Throwable t = re; t != null; t = t.getCause()) {
         if (t instanceof UnknownHostException || t instanceof SSLHandshakeException) {
@@ -336,8 +355,15 @@ public final class OAuth2TokenManager implements TokenProvider {
 
   /**
    * Attempts graceful degradation for transient failures. Returns the cached token
-   * if it is still unexpired and the failure is transient (ServiceUnavailableException
-   * or RateLimitedException). Rethrows permanent failures immediately.
+   * if it is still unexpired and the failure is transient (ServiceUnavailableException,
+   * RateLimitedException, or InvalidEndpointException). Rethrows credential and
+   * configuration failures immediately.
+   *
+   * <p>InvalidEndpointException degrades because the endpoint is immutable config:
+   * a cached token proves this exact endpoint worked, so a DNS failure, TLS
+   * handshake reset, or proxy 404 now is an infrastructure blip, not a
+   * misconfiguration. With no cached token it still throws, so a genuinely wrong
+   * endpoint surfaces on first use.
    *
    * <p>Never degrades once the manager is closed: a getToken() racing close() (its
    * refresh aborted by the closed-flag check or by close() cancelling the refresh
@@ -348,7 +374,9 @@ public final class OAuth2TokenManager implements TokenProvider {
     OAuth2Token cached = currentToken;
     if (!closed.get()
         && cached != null
-        && (e instanceof ServiceUnavailableException || e instanceof RateLimitedException)
+        && (e instanceof ServiceUnavailableException
+            || e instanceof RateLimitedException
+            || e instanceof InvalidEndpointException)
         && clock.instant().isBefore(cached.expiresAt())) {
       log.warn("Transient refresh failure for client {}. Returning current token (expires at {}): {}",
           config.getClientId(), cached.expiresAt(), e.getMessage());
@@ -425,23 +453,31 @@ public final class OAuth2TokenManager implements TokenProvider {
       // (even if a newer refresh has since started) so it is never lost. The
       // returned future completes only after the handler runs, so callers that
       // join on it — including eager fetch — see currentToken already published.
+      //
+      // orTimeout bounds the shared future itself. Without it, a refresh that never
+      // finishes (a custom client with no callTimeout, a blocking secret supplier)
+      // leaves ongoingRefresh permanently not-done: every caller would join the dead
+      // future and no new refresh could ever start. The stuck task keeps running,
+      // but single-flight is released so the next caller can try again.
       AtomicReference<CompletableFuture<OAuth2Token>> publishedRef = new AtomicReference<>();
       CompletableFuture<OAuth2Token> published =
-          startNewRefresh().whenComplete((result, error) -> {
-            refreshLock.lock();
-            try {
-              if (error == null) {
-                currentToken = result; // Successfully obtained a new token
-              }
-              // Clear only if this is still the current refresh (close() or a
-              // newer refresh may have replaced it).
-              if (ongoingRefresh == publishedRef.get()) {
-                ongoingRefresh = null;
-              }
-            } finally {
-              refreshLock.unlock();
-            }
-          });
+          startNewRefresh()
+              .orTimeout(overallTimeout.toMillis(), TimeUnit.MILLISECONDS)
+              .whenComplete((result, error) -> {
+                refreshLock.lock();
+                try {
+                  if (error == null) {
+                    currentToken = result; // Successfully obtained a new token
+                  }
+                  // Clear only if this is still the current refresh (close() or a
+                  // newer refresh may have replaced it).
+                  if (ongoingRefresh == publishedRef.get()) {
+                    ongoingRefresh = null;
+                  }
+                } finally {
+                  refreshLock.unlock();
+                }
+              });
       publishedRef.set(published);
       ongoingRefresh = published;
       return published;
@@ -837,12 +873,13 @@ public final class OAuth2TokenManager implements TokenProvider {
       scopes = parseScopes(scopeNode.asText());
     }
 
-    if (expiresIn <= config.getRefreshThreshold().getSeconds()
+    Duration configuredThreshold = config.getRefreshThreshold();
+    Duration halfLifetime = Duration.ofSeconds(expiresIn).dividedBy(2);
+    if (configuredThreshold.compareTo(halfLifetime) > 0
         && shortLivedTokenWarningLogged.compareAndSet(false, true)) {
-      log.warn("Token lifetime ({}s) <= refreshThreshold ({}s) for client {}. "
-          + "Every getToken() call will trigger a refresh. "
-          + "Consider reducing refreshThreshold.",
-          expiresIn, config.getRefreshThreshold().getSeconds(), config.getClientId());
+      log.warn("refreshThreshold ({}ms) exceeds half the token lifetime ({}s) for client {}. "
+          + "Refreshing {}ms before expiry instead; the outage fallback window shrinks accordingly.",
+          configuredThreshold.toMillis(), expiresIn, config.getClientId(), halfLifetime.toMillis());
     }
 
     Instant now = clock.instant();
@@ -869,6 +906,10 @@ public final class OAuth2TokenManager implements TokenProvider {
             .minimumNumberOfCalls(config.getCircuitBreakerMinimumCalls())
             .waitDurationInOpenState(config.getCircuitBreakerWaitDuration())
             .permittedNumberOfCallsInHalfOpenState(HALF_OPEN_CALLS)
+            // A hung half-open probe holds the only permit; the default (0) waits
+            // forever in HALF_OPEN, rejecting every call. Re-open after the same
+            // deadline that releases the shared refresh future.
+            .maxWaitDurationInHalfOpenState(overallTimeout)
             .recordException(e -> {
               if (e instanceof ServiceUnavailableException) return true;
               if (e instanceof UncheckedIOException) {
@@ -1015,15 +1056,21 @@ public final class OAuth2TokenManager implements TokenProvider {
       return;
     }
 
-    // Cancel any ongoing refresh operation safely under the lock
+    // Detach the ongoing refresh under the lock, but cancel it after releasing:
+    // cancel() runs every dependent stage synchronously on this thread, including
+    // callers' getTokenAsync() callbacks. Running foreign code under refreshLock
+    // would deadlock if a callback waits on a thread that needs the lock (e.g.
+    // one calling invalidate()).
+    CompletableFuture<OAuth2Token> toCancel;
     refreshLock.lock();
     try {
-      if (ongoingRefresh != null) {
-        ongoingRefresh.cancel(true);
-        ongoingRefresh = null;
-      }
+      toCancel = ongoingRefresh;
+      ongoingRefresh = null;
     } finally {
       refreshLock.unlock();
+    }
+    if (toCancel != null) {
+      toCancel.cancel(true);
     }
 
     // Abort in-flight HTTP calls before awaiting the executor, but only for a

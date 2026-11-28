@@ -20,6 +20,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import okhttp3.mockwebserver.MockResponse;
 import org.junit.jupiter.api.Test;
 
@@ -188,5 +195,90 @@ class TokenManagerReviewFixesTest extends AbstractMockServerTest {
 
     mockWebServer.enqueue(successResponse("fresh", 3600));
     assertThat(tokenManager.getToken()).isEqualTo("fresh");
+  }
+
+  /** Secret supplier whose first call blocks until released; later calls return at once. */
+  private static Supplier<String> blockingFirstCall(CountDownLatch entered, CountDownLatch release) {
+    AtomicInteger calls = new AtomicInteger();
+    return () -> {
+      if (calls.getAndIncrement() == 0) {
+        entered.countDown();
+        try {
+          release.await();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      return "secret";
+    };
+  }
+
+  // A refresh that never finishes (blocking secret supplier, or a custom client with
+  // no callTimeout) must not hold single-flight forever: the shared future times out
+  // and the next caller starts a fresh refresh.
+  @Test
+  void hungRefreshReleasesSingleFlightAfterOverallTimeout() throws Exception {
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    OAuth2TokenManager mgr = new OAuth2TokenManager(TokenConfig.builder()
+        .tokenEndpoint(mockWebServer.url(TOKEN_ENDPOINT).toString())
+        .clientId("hung-refresh-" + UUID.randomUUID())
+        .clientSecretSupplier(blockingFirstCall(entered, release))
+        .httpTimeout(Duration.ofMillis(100))
+        .maxRetryAttempts(1) // overallTimeout = 100ms + 5s buffer
+        .refreshThreshold(REFRESH_THRESHOLD)
+        .httpClient(httpClient)
+        .build());
+    try {
+      CompletableFuture<String> stuck = mgr.getTokenAsync();
+      assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+      assertThat(stuck)
+          .failsWithin(Duration.ofSeconds(10))
+          .withThrowableOfType(ExecutionException.class)
+          .withCauseInstanceOf(ServiceUnavailableException.class)
+          .withMessageContaining("timed out");
+
+      mockWebServer.enqueue(successResponse("fresh", 3600));
+      assertThat(mgr.getToken()).isEqualTo("fresh");
+    } finally {
+      release.countDown();
+      mgr.close();
+    }
+  }
+
+  // close() must not run caller callbacks while holding refreshLock: a callback that
+  // waits on a thread calling invalidate() would otherwise deadlock.
+  @Test
+  void closeRunsAsyncCallbacksOutsideRefreshLock() throws Exception {
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    OAuth2TokenManager mgr = new OAuth2TokenManager(TokenConfig.builder()
+        .tokenEndpoint(mockWebServer.url(TOKEN_ENDPOINT).toString())
+        .clientId("close-callback-" + UUID.randomUUID())
+        .clientSecretSupplier(blockingFirstCall(entered, release))
+        .httpTimeout(HTTP_TIMEOUT)
+        .refreshThreshold(REFRESH_THRESHOLD)
+        .httpClient(httpClient)
+        .build());
+    mockWebServer.enqueue(successResponse("late", 3600));
+
+    AtomicBoolean invalidateCompleted = new AtomicBoolean();
+    mgr.getTokenAsync().whenComplete((token, error) -> {
+      Thread other = Thread.ofVirtual().start(mgr::invalidate);
+      try {
+        invalidateCompleted.set(other.join(Duration.ofSeconds(2)));
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      release.countDown();
+    });
+    assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+    mgr.close();
+
+    assertThat(invalidateCompleted)
+        .as("invalidate() on another thread must not block behind close()'s lock")
+        .isTrue();
   }
 }

@@ -34,7 +34,11 @@ Multiple threads calling `getToken()` at the same time trigger a single HTTP req
 
 If a refresh fails with a transient error and the cached token is still valid, `getToken()` returns the cached token.
 
-If a refresh fails with a permanent error (bad credentials, bad config, unreachable endpoint), the exception propagates immediately. Permanent errors are never masked by a stale cache.
+If a refresh fails with a permanent error (bad credentials, bad config), the exception propagates immediately. Permanent errors are never masked by a stale cache.
+
+An unreachable endpoint (DNS failure, TLS handshake failure, non-auth 4xx) falls back to the cached token like a transient error. The endpoint can't change after construction, so a cached token proves it worked before. With no cached token, `InvalidEndpointException` propagates, so a wrong endpoint still fails on first use.
+
+The fallback window is `refreshThreshold` (default 30s): that is how long the identity provider can be unavailable before `getToken()` starts throwing. Raise it if you need to tolerate longer outages. It is clamped to half the token lifetime, so a large value is safe even if the server issues short-lived tokens: with 5-minute tokens and a 10-minute threshold, the manager refreshes 2.5 minutes before expiry (and logs a one-time warning).
 
 Call `invalidate()` if a downstream service rejects the token (server-side revocation). The next `getToken()` fetches fresh.
 

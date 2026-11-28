@@ -89,6 +89,10 @@ final class KeycloakTestSupport {
         try {
             KEYCLOAK = new KeycloakContainer("quay.io/keycloak/keycloak:26.5")
                     .withRealmImportFile("test-realm-realm.json")
+                    // The library's default heap percentages assume a large Docker
+                    // host; on a small VM (e.g. Colima's 2 GiB default) Keycloak
+                    // dies at startup with OutOfMemoryError: Java heap space.
+                    .withRamPercentage(50, 70)
                     .useTls();
             KEYCLOAK.start();
         } catch (Exception e) {

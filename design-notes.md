@@ -14,7 +14,8 @@ Exceptions are classified as permanent or transient. The distinction drives ever
 
 | Category | Exception types | Retried | Trips CB | Graceful degradation |
 |---|---|---|---|---|
-| Permanent | `InvalidCredentialsException`, `InvalidConfigurationException`, `InvalidEndpointException` | No | No (counted as success) | No — throws immediately |
+| Permanent | `InvalidCredentialsException`, `InvalidConfigurationException` | No | No (counted as success) | No — throws immediately |
+| Endpoint | `InvalidEndpointException` | No | No (counted as success) | Yes — returns cached token if unexpired |
 | Transient | `ServiceUnavailableException`, `UncheckedIOException` | `UncheckedIOException` only | Yes | Yes — returns cached token if unexpired |
 | Rate limit | `RateLimitedException` | No | No (ignored) | Yes — returns cached token if unexpired |
 
@@ -34,7 +35,13 @@ The 100% threshold means: keep trying during brownout (retry + graceful degradat
 
 When a refresh fails with a transient error and the cached token has not reached its hard `expiresAt` timestamp, `getToken()` returns the cached token and logs a warning. Availability over freshness.
 
-This does not apply to permanent errors. Bad credentials, bad configuration, and unreachable endpoints always throw — a stale token would just defer the failure to the downstream service.
+This does not apply to permanent errors. Bad credentials and bad configuration always throw — a stale token would just defer the failure to the downstream service.
+
+Endpoint failures (DNS, TLS handshake, non-auth 4xx) do degrade. The endpoint is immutable config, so a cached token proves it resolved and answered before; a failure now is an infrastructure blip (DNS hiccup, proxy 404 during a deploy). With no cached token they still throw, so a misconfigured endpoint fails on first use.
+
+## Refresh deadline
+
+The shared refresh future is bounded by `orTimeout(overallTimeout)`. Without it, a refresh that never completes (custom client without `callTimeout`, a blocking secret supplier) would hold single-flight forever and no new refresh could start. The stuck task keeps running; only the shared future is released.
 
 ## Virtual thread compatibility
 
